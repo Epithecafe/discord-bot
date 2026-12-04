@@ -24,10 +24,18 @@ class Database:
                     username TEXT NOT NULL,
                     full_name TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    last_membership_date TEXT NOT NULL
+                    last_membership_date TEXT NOT NULL,
+                    ended_at TEXT,
+                    ended_by TEXT
                 );
                 """
             )
+            # Migration des bases créées avant l'ajout du dé-membrage
+            async with db.execute("PRAGMA table_info(members)") as cursor:
+                columns = {row[1] for row in await cursor.fetchall()}
+            for column in ("ended_at", "ended_by"):
+                if column not in columns:
+                    await db.execute(f"ALTER TABLE members ADD COLUMN {column} TEXT")
             await db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS memberships (
@@ -69,7 +77,8 @@ class Database:
                 await db.execute(
                     """
                     UPDATE members
-                    SET username = ?, full_name = ?, last_membership_date = ?
+                    SET username = ?, full_name = ?, last_membership_date = ?,
+                        ended_at = NULL, ended_by = NULL
                     WHERE discord_id = ?
                     """,
                     (username, full_name, new_last_date, discord_id),
@@ -108,7 +117,10 @@ class Database:
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
-                "SELECT discord_id, username, full_name, created_at, last_membership_date FROM members WHERE discord_id = ?",
+                """
+                SELECT discord_id, username, full_name, created_at, last_membership_date, ended_at, ended_by
+                FROM members WHERE discord_id = ?
+                """,
                 (discord_id,),
             ) as cursor:
                 member_row = await cursor.fetchone()
@@ -133,8 +145,31 @@ class Database:
             "full_name": member_row["full_name"],
             "created_at": member_row["created_at"],
             "last_membership_date": member_row["last_membership_date"],
+            "ended_at": member_row["ended_at"],
+            "ended_by": member_row["ended_by"],
             "history": [dict(row) for row in history_rows],
         }
+
+    async def get_membership_states(self) -> dict[str, dict[str, Any]]:
+        """Retourne, pour chaque ID Discord enregistré, sa dernière date de membrage et sa date de fin éventuelle."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute("SELECT discord_id, last_membership_date, ended_at FROM members") as cursor:
+                rows = await cursor.fetchall()
+        return {row[0]: {"last_membership_date": row[1], "ended_at": row[2]} for row in rows}
+
+    async def end_membership(self, discord_id: str, ended_by: str | None = None) -> bool:
+        """Met fin à l'adhésion d'un membre sans supprimer ses informations.
+
+        Retourne False si la personne n'est pas dans la base ou si son adhésion était déjà terminée.
+        """
+        now_iso = datetime.now().isoformat()
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                "UPDATE members SET ended_at = ?, ended_by = ? WHERE discord_id = ? AND ended_at IS NULL",
+                (now_iso, ended_by, discord_id),
+            )
+            await db.commit()
+            return cursor.rowcount > 0
 
     async def get_all_members(self) -> list[dict[str, Any]]:
         """Récupère tous les membres avec leur historique concaténé."""
@@ -148,6 +183,7 @@ class Database:
                     m.full_name,
                     m.created_at,
                     m.last_membership_date,
+                    m.ended_at,
                     COUNT(h.id) AS total_adhesions,
                     GROUP_CONCAT(h.membership_date, ' ; ') AS historique_dates
                 FROM members m
@@ -173,6 +209,7 @@ class Database:
                 "Pseudo Discord",
                 "Nom complet",
                 "Dernière date de membrage",
+                "Dé-membré le",
                 "Date de création fiche",
                 "Nombre d'adhésions",
                 "Historique des dates",
@@ -186,6 +223,7 @@ class Database:
                     m.get("username", ""),
                     m.get("full_name", ""),
                     m.get("last_membership_date", ""),
+                    (m.get("ended_at") or "")[:10],
                     m.get("created_at", ""),
                     m.get("total_adhesions", 0),
                     m.get("historique_dates", "") or m.get("last_membership_date", ""),

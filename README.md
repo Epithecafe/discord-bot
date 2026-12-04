@@ -25,9 +25,41 @@ Toutes les interactions se font via des **Commandes Slash** (`/`) avec vérifica
 | `/member <user> <full_name> [date]` | **bureau** | Enregistre un membre (ID Discord, nom complet, date d'adhésion). Si le membre existe déjà, ajoute une ré-adhésion à son historique et met à jour sa dernière date. Attribue automatiquement le rôle `Membre` si activé. |
 | `/info [user]` | **Membre** (ou bureau) | Envoie **en message privé (MP)** les informations de membrage et la dernière date d'adhésion du membre. Par défaut, consulte ses propres informations. |
 | `/export` | **bureau** | Génère et envoie en réponse privée (**éphémère**) l'export complet : un fichier **CSV** (compatible Excel / Sheets) et la copie brute de la base de données **SQLite** (`.db`). |
+| `/demembrer <user>` | **bureau** | Met fin à l'adhésion d'une personne avant son expiration : retire le rôle `Membre` et donne le rôle `visiting`. Ses informations et son historique **restent dans la base** (colonne « Dé-membré le » dans l'export). Un nouveau `/member` la ré-enregistre. Réponse privée (**éphémère**). |
+| `/non_membres` | **bureau** | Liste en réponse privée (**éphémère**) les personnes présentes sur le serveur (hors bots) qui n'ont pas d'adhésion en cours (jamais enregistrées ou adhésion expirée). Si la liste est trop longue, elle est envoyée en fichier CSV. |
 
 > [!TIP]
-> **Persistance automatique du rôle Membre** : Si un membre enregistré dans la base quitte le serveur puis le rejoint plus tard, l'événement `on_member_join` détecte automatiquement sa présence dans la base SQLite et lui réattribue immédiatement son rôle `Membre`.
+> **Persistance automatique du rôle Membre** : Si un membre enregistré dans la base quitte le serveur puis le rejoint plus tard, l'événement `on_member_join` détecte automatiquement sa présence dans la base SQLite et lui réattribue immédiatement son rôle `Membre` si son adhésion est toujours en cours (sinon le rôle `visiting`).
+
+### 🔄 États possibles d'une personne sur le serveur
+
+Une adhésion est **en cours** pendant `MEMBERSHIP_DURATION_DAYS` jours (365 par défaut) à partir de la dernière date de membrage. Le bot vérifie les rôles de tout le serveur **au démarrage puis toutes les heures** : chaque personne avec une adhésion en cours a le rôle `Membre`, toutes les autres ont le rôle `visiting`.
+
+```mermaid
+stateDiagram-v2
+    direction LR
+
+    state "Hors serveur" as Hors
+    state "Visiteur : rôle visiting (jamais membre ou adhésion expirée)" as Visiteur
+    state "Membre : rôle Membre (adhésion en cours)" as Membre
+
+    [*] --> Hors
+    Hors --> Visiteur : rejoint le serveur, sans adhésion en cours
+    Hors --> Membre : rejoint le serveur, adhésion en cours
+    Visiteur --> Membre : /member (ajoute Membre, retire visiting)
+    Membre --> Membre : /member (renouvellement, ajouté à l'historique)
+    Membre --> Visiteur : adhésion expirée ou /demembrer (retire Membre, ajoute visiting)
+    Visiteur --> Hors : quitte le serveur
+    Membre --> Hors : quitte le serveur
+```
+
+Les informations d'une personne ne sont jamais supprimées de la base : quand son adhésion expire ou qu'elle quitte le serveur, sa fiche et son historique restent consultables avec `/info` et `/export`.
+
+Cas particuliers :
+- **Les bots** sont ignorés et ne passent par aucun de ces états.
+- **Si `AUTO_ASSIGN_MEMBER_ROLE=false`**, le bot ne touche jamais au rôle `Membre` (ni ajout, ni retrait) : il gère seulement le rôle `visiting`.
+- **Si le bot manque de permissions** (*Gérer les rôles*, rôle du bot placé au-dessus des rôles `Membre` et `visiting`), l'enregistrement en base a lieu mais les rôles ne changent pas. L'erreur est écrite dans les logs et le bot réessaie à chaque vérification.
+- **Quitter le serveur** fait perdre tous les rôles (c'est Discord qui les retire), mais la fiche reste dans la base.
 
 ---
 
@@ -192,7 +224,7 @@ chabeille/
 │   ├── database.py           # Gestionnaire asynchrone SQLite (aiosqlite)
 │   └── cogs/
 │       ├── __init__.py
-│       └── members.py        # Commandes slash : /member, /info, /export
+│       └── members.py        # Commandes slash : /member, /info, /export, /demembrer, /non_membres
 ├── systemd/
 │   └── chabeille.service     # Définition de l'unité de service Debian
 ├── deploy/

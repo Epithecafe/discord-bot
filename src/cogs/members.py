@@ -1,9 +1,9 @@
 import io
 import logging
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from src.config import Config
 from src.database import Database
@@ -34,6 +34,69 @@ def user_has_role(member: discord.Member, role_name: str) -> bool:
         return True
     target = role_name.strip().lower()
     return any(role.name.strip().lower() == target for role in member.roles)
+
+
+def find_role(guild: discord.Guild, role_name: str) -> discord.Role | None:
+    """Cherche un rôle du serveur par nom (insensible à la casse)."""
+    if not role_name:
+        return None
+    target = role_name.strip().lower()
+    return discord.utils.find(lambda r: r.name.strip().lower() == target, guild.roles)
+
+
+def membership_end_date(last_date: str | None, duration_days: int) -> date | None:
+    """Date à laquelle une adhésion expire (premier jour où elle n'est plus valable)."""
+    if not last_date:
+        return None
+    try:
+        start = datetime.strptime(last_date, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    return start + timedelta(days=duration_days)
+
+
+def is_membership_active(last_date: str | None, duration_days: int, today: date | None = None) -> bool:
+    """Vrai si la dernière adhésion est encore valable aujourd'hui."""
+    end = membership_end_date(last_date, duration_days)
+    if end is None:
+        return False
+    return (today or date.today()) < end
+
+
+def member_is_active(data: dict | None, duration_days: int, today: date | None = None) -> bool:
+    """Vrai si une fiche de la base correspond à une adhésion en cours (ni expirée, ni dé-membrée)."""
+    if not data or data.get("ended_at"):
+        return False
+    return is_membership_active(data.get("last_membership_date"), duration_days, today)
+
+
+def compute_role_changes(member, active: bool, membre_role, visiting_role, manage_membre: bool) -> tuple[list, list]:
+    """Calcule les rôles à ajouter et à retirer pour qu'une personne ait les bons rôles.
+
+    - adhésion en cours : rôle Membre (si géré par le bot), pas de rôle visiting ;
+    - sinon : rôle visiting, pas de rôle Membre (si géré par le bot).
+    """
+    to_add, to_remove = [], []
+    if active:
+        if manage_membre and membre_role and membre_role not in member.roles:
+            to_add.append(membre_role)
+        if visiting_role and visiting_role in member.roles:
+            to_remove.append(visiting_role)
+    else:
+        if visiting_role and visiting_role not in member.roles:
+            to_add.append(visiting_role)
+        if manage_membre and membre_role and membre_role in member.roles:
+            to_remove.append(membre_role)
+    return to_add, to_remove
+
+
+def find_non_members(guild_members, active_ids: set[str]) -> list:
+    """Retourne les comptes humains du serveur sans adhésion en cours, triés par nom affiché."""
+    non_members = [
+        m for m in guild_members
+        if not m.bot and str(m.id) not in active_ids
+    ]
+    return sorted(non_members, key=lambda m: m.display_name.lower())
 
 
 class MembersCog(commands.Cog, name="Gestion des membres"):
@@ -111,29 +174,19 @@ class MembersCog(commands.Cog, name="Gestion des membres"):
             )
             return
 
-        # Attribution automatique du rôle Discord "Membre" si configuré
-        role_status_msg = "Non attribué"
-        if self.config.auto_assign_member_role and interaction.guild:
-            target_role = discord.utils.find(
-                lambda r: r.name.strip().lower() == self.config.role_membre.strip().lower(),
-                interaction.guild.roles,
+        # Mise à jour des rôles Discord (Membre / visiting) selon l'adhésion
+        try:
+            member_data = await self.db.get_member(str(user.id))
+            active = member_is_active(member_data, self.config.membership_duration_days)
+            role_report = await self.apply_roles(
+                user, active, reason=f"Adhésion enregistrée par {interaction.user} via /member"
             )
-            if target_role:
-                if target_role not in user.roles:
-                    try:
-                        await user.add_roles(
-                            target_role,
-                            reason=f"Adhésion enregistrée par {interaction.user} via /member",
-                        )
-                        role_status_msg = f"Rôle **{target_role.name}** attribué"
-                    except discord.Forbidden:
-                        role_status_msg = f"⚠️ Impossible d'attribuer le rôle **{target_role.name}** (permissions insuffisantes)"
-                    except Exception as err:
-                        role_status_msg = f"⚠️ Erreur lors de l'attribution du rôle : {err}"
-                else:
-                    role_status_msg = f"Possède déjà le rôle **{target_role.name}**"
-            else:
-                role_status_msg = f"⚠️ Rôle **{self.config.role_membre}** introuvable sur le serveur"
+            role_status_msg = "\n".join(role_report) or "Rôles déjà à jour"
+            if not active:
+                role_status_msg += "\n⚠️ Cette adhésion est déjà expirée"
+        except Exception as err:
+            logger.exception("Erreur lors de la mise à jour des rôles : %s", err)
+            role_status_msg = f"⚠️ Erreur lors de la mise à jour des rôles : {err}"
 
         # Construction de l'embed de confirmation
         title = "🔄 Adhésion renouvelée" if result["is_renewal"] else "✅ Nouveau membre enregistré"
@@ -225,6 +278,16 @@ class MembersCog(commands.Cog, name="Gestion des membres"):
         embed.add_field(name="Compte Discord", value=f"{target_user.mention} (`{data['username']}`)", inline=True)
         embed.add_field(name="ID Discord", value=f"`{data['discord_id']}`", inline=True)
         embed.add_field(name="Dernière date de membrage", value=f"📅 **{data['last_membership_date']}**", inline=False)
+        end = membership_end_date(data["last_membership_date"], self.config.membership_duration_days)
+        if data.get("ended_at"):
+            status = f"❌ Dé-membré le {data['ended_at'][:10]}"
+        elif end is None:
+            status = "❓ Inconnu"
+        elif date.today() < end:
+            status = f"✅ En cours (expire le {end.isoformat()})"
+        else:
+            status = f"❌ Expirée depuis le {end.isoformat()}"
+        embed.add_field(name="Statut de l'adhésion", value=status, inline=False)
         embed.add_field(name="Historique des adhésions", value=history_text, inline=False)
         embed.set_footer(text=f"Serveur : {interaction.guild.name}")
 
@@ -316,66 +379,244 @@ class MembersCog(commands.Cog, name="Gestion des membres"):
             )
 
     # ------------------------------------------------------------------
-    # Événement : retour d'un membre sur le serveur
+    # Commande /demembrer
+    # ------------------------------------------------------------------
+    @app_commands.command(
+        name="demembrer",
+        description="Mettre fin à l'adhésion d'un membre, ses informations restent dans la base (rôle bureau requis)",
+    )
+    @app_commands.describe(user="Le compte Discord de la personne à dé-membrer")
+    async def demembrer(self, interaction: discord.Interaction, user: discord.User):
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "❌ Cette commande doit être exécutée au sein d'un serveur Discord.",
+                ephemeral=True,
+            )
+            return
+
+        if not user_has_role(interaction.user, self.config.role_bureau):
+            await interaction.response.send_message(
+                f"❌ Vous n'avez pas la permission d'exécuter cette commande. Rôle requis : **{self.config.role_bureau}**.",
+                ephemeral=True,
+            )
+            return
+
+        try:
+            data = await self.db.get_member(str(user.id))
+            if not data:
+                await interaction.response.send_message(
+                    f"ℹ️ {user.mention} n'est pas enregistré(e) dans la base, il n'y a rien à faire.",
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            if not member_is_active(data, self.config.membership_duration_days):
+                await interaction.response.send_message(
+                    f"ℹ️ {user.mention} (**{data['full_name']}**) n'a déjà plus d'adhésion en cours.",
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+
+            await self.db.end_membership(str(user.id), ended_by=str(interaction.user.id))
+        except Exception as exc:
+            logger.exception("Erreur lors du dé-membrage : %s", exc)
+            await interaction.response.send_message(
+                "❌ Une erreur interne est survenue lors de la mise à jour de la base de données.",
+                ephemeral=True,
+            )
+            return
+
+        # Mise à jour des rôles si la personne est sur le serveur
+        guild_member = interaction.guild.get_member(user.id)
+        if guild_member:
+            role_report = await self.apply_roles(
+                guild_member, False, reason=f"Dé-membré(e) par {interaction.user} via /demembrer"
+            )
+            role_status_msg = "\n".join(role_report) or "Rôles déjà à jour"
+        else:
+            role_status_msg = "N'est plus sur le serveur"
+
+        embed = discord.Embed(title="🚪 Adhésion terminée", color=discord.Color.red(), timestamp=datetime.now())
+        embed.add_field(name="Membre Discord", value=f"{user.mention} (`{user}`)", inline=True)
+        embed.add_field(name="Nom complet", value=data["full_name"], inline=True)
+        embed.add_field(name="Rôle serveur", value=role_status_msg, inline=False)
+        embed.set_footer(
+            text=f"Par {interaction.user.display_name} · Les informations restent dans la base. /member pour ré-enregistrer."
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    # ------------------------------------------------------------------
+    # Commande /non_membres
+    # ------------------------------------------------------------------
+    @app_commands.command(
+        name="non_membres",
+        description="Lister les personnes présentes sur le serveur sans adhésion en cours (rôle bureau requis)",
+    )
+    async def non_membres(self, interaction: discord.Interaction):
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "❌ Cette commande doit être exécutée au sein d'un serveur Discord.",
+                ephemeral=True,
+            )
+            return
+
+        if not user_has_role(interaction.user, self.config.role_bureau):
+            await interaction.response.send_message(
+                f"❌ Vous n'avez pas la permission d'exécuter cette commande. Rôle requis : **{self.config.role_bureau}**.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            guild = interaction.guild
+            # S'assurer que la liste complète des membres du serveur est en cache
+            if not guild.chunked:
+                await guild.chunk()
+
+            active_ids = await self._active_member_ids()
+            non_members = find_non_members(guild.members, active_ids)
+        except Exception as exc:
+            logger.exception("Erreur lors de la recherche des non-membres : %s", exc)
+            await interaction.followup.send(
+                content="❌ Une erreur interne est survenue lors de la récupération des données.",
+                ephemeral=True,
+            )
+            return
+
+        if not non_members:
+            await interaction.followup.send(
+                content="✅ Toutes les personnes présentes sur le serveur ont une adhésion en cours.",
+                ephemeral=True,
+            )
+            return
+
+        header = f"👥 **{len(non_members)} personne(s) présente(s) sur le serveur sans adhésion en cours :**\n"
+        lines = [f"• {m.mention} (`{m}`)" for m in non_members]
+        content = header + "\n".join(lines)
+
+        if len(content) <= 2000:
+            await interaction.followup.send(
+                content=content,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        # Liste trop longue pour un message Discord : envoi en fichier
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        file_text = "\n".join(f"{m.id};{m};{m.display_name}" for m in non_members)
+        file = discord.File(
+            fp=io.BytesIO(("ID Discord;Pseudo;Nom affiché\n" + file_text).encode("utf-8-sig")),
+            filename=f"non_membres_{today_str}.csv",
+        )
+        await interaction.followup.send(
+            content=header + "*Liste trop longue pour être affichée, voir le fichier joint.*",
+            file=file,
+            ephemeral=True,
+        )
+
+    # ------------------------------------------------------------------
+    # Gestion des rôles Membre / visiting
+    # ------------------------------------------------------------------
+    async def _active_member_ids(self) -> set[str]:
+        """IDs Discord des personnes dont l'adhésion est en cours."""
+        states = await self.db.get_membership_states()
+        return {
+            discord_id
+            for discord_id, state in states.items()
+            if member_is_active(state, self.config.membership_duration_days)
+        }
+
+    async def apply_roles(self, member: discord.Member, active: bool, reason: str) -> list[str]:
+        """Met les rôles Membre / visiting d'une personne en accord avec son adhésion.
+
+        Retourne la liste des changements effectués (ou des erreurs), pour affichage.
+        """
+        membre_role = find_role(member.guild, self.config.role_membre)
+        visiting_role = find_role(member.guild, self.config.role_visiting)
+        to_add, to_remove = compute_role_changes(
+            member,
+            active,
+            membre_role,
+            visiting_role,
+            manage_membre=self.config.auto_assign_member_role,
+        )
+
+        report: list[str] = []
+        for role in to_add:
+            try:
+                await member.add_roles(role, reason=reason)
+                report.append(f"Rôle **{role.name}** attribué")
+            except Exception as err:
+                logger.warning("Impossible d'attribuer le rôle '%s' à %s : %s", role.name, member, err)
+                report.append(f"⚠️ Impossible d'attribuer le rôle **{role.name}** (vérifier les permissions du bot)")
+        for role in to_remove:
+            try:
+                await member.remove_roles(role, reason=reason)
+                report.append(f"Rôle **{role.name}** retiré")
+            except Exception as err:
+                logger.warning("Impossible de retirer le rôle '%s' à %s : %s", role.name, member, err)
+                report.append(f"⚠️ Impossible de retirer le rôle **{role.name}** (vérifier les permissions du bot)")
+        return report
+
+    async def sync_guild_roles(self, guild: discord.Guild) -> int:
+        """Synchronise les rôles de toutes les personnes du serveur. Retourne le nombre de personnes modifiées."""
+        if not guild.chunked:
+            await guild.chunk()
+        active_ids = await self._active_member_ids()
+        changed = 0
+        for member in guild.members:
+            if member.bot:
+                continue
+            active = str(member.id) in active_ids
+            reason = "Adhésion en cours" if active else "Pas d'adhésion en cours (non membre ou adhésion expirée)"
+            if await self.apply_roles(member, active, reason):
+                changed += 1
+        return changed
+
+    @tasks.loop(hours=1)
+    async def role_sync_loop(self) -> None:
+        """Vérifie régulièrement les adhésions expirées et corrige les rôles."""
+        for guild in self.bot.guilds:
+            try:
+                changed = await self.sync_guild_roles(guild)
+                if changed:
+                    logger.info("Synchronisation des rôles sur %s : %d personne(s) modifiée(s).", guild.name, changed)
+            except Exception as exc:
+                logger.exception("Erreur lors de la synchronisation des rôles sur %s : %s", guild.name, exc)
+
+    @role_sync_loop.before_loop
+    async def _before_role_sync(self) -> None:
+        await self.bot.wait_until_ready()
+
+    async def cog_load(self) -> None:
+        self.role_sync_loop.start()
+
+    async def cog_unload(self) -> None:
+        self.role_sync_loop.cancel()
+
+    # ------------------------------------------------------------------
+    # Événement : arrivée d'une personne sur le serveur
     # ------------------------------------------------------------------
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member) -> None:
-        """Réattribue automatiquement le rôle Membre si l'utilisateur est déjà dans la base."""
-        if not self.config.auto_assign_member_role:
+        """Donne le rôle Membre si l'adhésion est en cours, sinon le rôle visiting."""
+        if member.bot:
             return
 
         try:
             member_data = await self.db.get_member(str(member.id))
-            if not member_data:
-                return
-
-            logger.info(
-                "Le membre %s (ID: %s) a rejoint le serveur et figure dans la base SQLite (adhésion : %s).",
-                member,
-                member.id,
-                member_data.get("last_membership_date"),
-            )
-
-            target_role = discord.utils.find(
-                lambda r: r.name.strip().lower() == self.config.role_membre.strip().lower(),
-                member.guild.roles,
-            )
-
-            if not target_role:
-                logger.warning(
-                    "Impossible de réattribuer le rôle : rôle '%s' introuvable sur le serveur %s.",
-                    self.config.role_membre,
-                    member.guild.name,
-                )
-                return
-
-            if target_role in member.roles:
-                return
-
-            try:
-                await member.add_roles(
-                    target_role,
-                    reason=f"Réattribution automatique : membre enregistré ({member_data.get('full_name')})",
-                )
-                logger.info(
-                    "Rôle '%s' réattribué avec succès à %s (%s).",
-                    target_role.name,
-                    member,
-                    member.id,
-                )
-            except discord.Forbidden:
-                logger.warning(
-                    "Permissions insuffisantes pour attribuer le rôle '%s' à %s (vérifier la hiérarchie des rôles).",
-                    target_role.name,
-                    member,
-                )
-            except Exception as role_err:
-                logger.exception(
-                    "Erreur lors de la réattribution du rôle '%s' à %s : %s",
-                    target_role.name,
-                    member,
-                    role_err,
-                )
+            active = member_is_active(member_data, self.config.membership_duration_days)
+            if active:
+                reason = f"Réattribution automatique : membre enregistré ({member_data.get('full_name')})"
+            else:
+                reason = "Arrivée d'une personne sans adhésion en cours"
+            report = await self.apply_roles(member, active, reason)
+            if report:
+                logger.info("Arrivée de %s (%s) : %s", member, member.id, " ; ".join(report))
         except Exception as exc:
             logger.exception("Erreur lors du traitement de l'arrivée du membre %s : %s", member, exc)
 

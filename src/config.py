@@ -15,6 +15,8 @@ class Config:
     auto_assign_member_role: bool
     db_path: Path
     log_level: str
+    role_visiting: str = "visiting"
+    membership_duration_days: int = 365
 
 def load_config() -> Config:
     token = os.getenv("DISCORD_TOKEN")
@@ -28,6 +30,10 @@ def load_config() -> Config:
 
     role_bureau = os.getenv("ROLE_BUREAU", "bureau").strip()
     role_membre = os.getenv("ROLE_MEMBRE", "Membre").strip()
+    role_visiting = os.getenv("ROLE_VISITING", "visiting").strip()
+
+    duration_str = os.getenv("MEMBERSHIP_DURATION_DAYS", "365").strip()
+    membership_duration_days = int(duration_str) if duration_str.isdigit() and int(duration_str) > 0 else 365
 
     auto_assign = os.getenv("AUTO_ASSIGN_MEMBER_ROLE", "true").strip().lower() in ("true", "1", "yes")
 
@@ -44,4 +50,6 @@ def load_config() -> Config:
         auto_assign_member_role=auto_assign,
         db_path=db_path,
         log_level=log_level,
+        role_visiting=role_visiting,
+        membership_duration_days=membership_duration_days,
     )
